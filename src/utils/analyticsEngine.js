@@ -1,0 +1,1078 @@
+export function formatCurrency(amount) {
+  if (amount === null || amount === undefined || Number.isNaN(Number(amount))) {
+    return 'N/A';
+  }
+  const num = Number(amount);
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: Math.abs(num) >= 1000 ? 0 : 2,
+  }).format(num);
+}
+
+export function formatExactCurrency(amount) {
+  if (amount === null || amount === undefined || Number.isNaN(Number(amount))) {
+    return 'N/A';
+  }
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(Number(amount));
+}
+
+export function formatNumber(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) {
+    return 'N/A';
+  }
+  return new Intl.NumberFormat('en-US').format(Math.round(Number(val)));
+}
+
+function getIsoWeekLabel(dateStr) {
+  if (!dateStr) return 'Undated';
+  const dt = new Date(`${dateStr}T00:00:00`);
+  if (Number.isNaN(dt.getTime())) return dateStr;
+  const startOfWeek = new Date(dt);
+  const day = dt.getDay();
+  const diff = dt.getDate() - day + (day === 0 ? -6 : 1);
+  startOfWeek.setDate(diff);
+  return `Wk ${startOfWeek.toISOString().slice(5, 10)}`;
+}
+
+function getMonthKey(dateStr) {
+  if (!dateStr || dateStr.length < 7) return 'Undated';
+  return dateStr.slice(0, 7);
+}
+
+function getMonthLabel(dateStr) {
+  if (!dateStr || dateStr.length < 7) return 'Undated';
+  const dt = new Date(`${dateStr.slice(0, 7)}-01T00:00:00`);
+  if (Number.isNaN(dt.getTime())) return dateStr.slice(0, 7);
+  return dt.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+}
+
+function round2(n) {
+  return Number((Number(n) || 0).toFixed(2));
+}
+
+export function generateStructuredInsights(analytics) {
+  const insights = [];
+  const { kpis, performance, inventory, categories, periodComparison } = analytics;
+
+  if (!kpis || kpis.uniqueProducts === 0) return insights;
+
+  if (performance.bestSellingProduct) {
+    insights.push({
+      id: 'fact-best-seller',
+      type: 'fact',
+      severity: 'positive',
+      title: `Highest-Selling Product: ${performance.bestSellingProduct.item}`,
+      description: `${performance.bestSellingProduct.item} leads unit volume with ${formatNumber(
+        performance.bestSellingProduct.sold
+      )} units sold (${performance.bestSellingProduct.category}), generating ${formatExactCurrency(
+        performance.bestSellingProduct.revenue
+      )} in revenue.`,
+      metricBadge: `${formatNumber(performance.bestSellingProduct.sold)} units`,
+    });
+  }
+
+  if (
+    performance.highestRevenueProduct &&
+    performance.highestRevenueProduct.item !== performance.bestSellingProduct?.item
+  ) {
+    insights.push({
+      id: 'fact-top-revenue',
+      type: 'fact',
+      severity: 'positive',
+      title: `Highest Revenue Generator: ${performance.highestRevenueProduct.item}`,
+      description: `${performance.highestRevenueProduct.item} generated the highest revenue at ${formatExactCurrency(
+        performance.highestRevenueProduct.revenue
+      )} from ${formatNumber(performance.highestRevenueProduct.sold)} units sold.`,
+      metricBadge: formatCurrency(performance.highestRevenueProduct.revenue),
+    });
+  }
+
+  if (categories[0]) {
+    const sharePct =
+      kpis.totalRevenue > 0
+        ? ((categories[0].revenue / kpis.totalRevenue) * 100).toFixed(1)
+        : '0.0';
+    insights.push({
+      id: 'fact-top-category',
+      type: 'fact',
+      severity: 'info',
+      title: `Top Revenue Category: ${categories[0].category}`,
+      description: `${categories[0].category} represents ${sharePct}% of total revenue (${formatExactCurrency(
+        categories[0].revenue
+      )}) across ${categories[0].productCount} unique products.`,
+      metricBadge: `${sharePct}% share`,
+    });
+  }
+
+  if (!kpis.hasCostData) {
+    insights.push({
+      id: 'fact-missing-cost',
+      type: 'fact',
+      severity: 'warning',
+      title: 'Purchase Price Missing — Profit Calculations Withheld',
+      description:
+        'No Purchase Price or Cost column was supplied in this selection. Gross Profit, Total Purchase Cost, and Profit Margin are intentionally omitted instead of estimated.',
+      metricBadge: 'Missing Cost',
+    });
+  } else if (periodComparison && periodComparison.profitChangePct !== null) {
+    const up = periodComparison.profitChangePct >= 0;
+    insights.push({
+      id: 'fact-profit-trend',
+      type: 'fact',
+      severity: up ? 'positive' : 'warning',
+      title: `Gross Profit ${up ? 'Increased' : 'Decreased'} by ${Math.abs(
+        periodComparison.profitChangePct
+      )}%`,
+      description: `Comparing ${periodComparison.currentLabel} (${formatExactCurrency(
+        periodComparison.currentProfit
+      )} profit) vs. ${periodComparison.previousLabel} (${formatExactCurrency(
+        periodComparison.previousProfit
+      )} profit).`,
+      metricBadge: `${up ? '+' : ''}${periodComparison.profitChangePct}%`,
+    });
+  }
+
+  if (performance.lossGeneratingProducts.length > 0) {
+    const worstLoss = performance.lossGeneratingProducts[0];
+    insights.push({
+      id: 'rec-loss-products',
+      type: 'recommendation',
+      severity: 'critical',
+      title: `Address ${performance.lossGeneratingProducts.length} Loss-Generating Product(s)`,
+      description: `${worstLoss.item} incurred a net loss of ${formatExactCurrency(
+        Math.abs(worstLoss.profit)
+      )} because Purchase Cost exceeded Selling Revenue. Review supplier costs or increase selling price.`,
+      metricBadge: `-${formatCurrency(Math.abs(worstLoss.profit))}`,
+    });
+  }
+
+  if (inventory.hasStockData && inventory.restockRecommendations.length > 0) {
+    const topRestock = inventory.restockRecommendations[0];
+    insights.push({
+      id: 'rec-restock',
+      type: 'recommendation',
+      severity: 'warning',
+      title: `Restock Needed: ${inventory.restockRecommendations.length} High-Demand Product(s)`,
+      description: `${topRestock.item} has ${formatNumber(
+        topRestock.availableStock
+      )} units remaining against ${formatNumber(
+        topRestock.sold
+      )} units sold. Suggested restock: +${formatNumber(
+        topRestock.suggestedRestockQty
+      )} units (14-day coverage assumption).`,
+      metricBadge: `+${formatNumber(topRestock.suggestedRestockQty)} units`,
+    });
+  }
+
+  if (performance.zeroSalesProducts.length > 0) {
+    const zeroNames = performance.zeroSalesProducts
+      .slice(0, 3)
+      .map((p) => p.item)
+      .join(', ');
+    const stuckUnits = performance.zeroSalesProducts.reduce(
+      (a, b) => a + (b.availableStock || 0),
+      0
+    );
+    insights.push({
+      id: 'rec-zero-sales',
+      type: 'recommendation',
+      severity: 'warning',
+      title: `Zero-Sale Inventory: ${performance.zeroSalesProducts.length} Product(s) Not Moving`,
+      description: `${zeroNames}${
+        performance.zeroSalesProducts.length > 3 ? ' and others' : ''
+      } recorded 0 sales${
+        inventory.hasStockData ? ` while occupying ${formatNumber(stuckUnits)} units of stock` : ''
+      }. Run clearance bundles or markdown campaigns to recover capital.`,
+      metricBadge: `${performance.zeroSalesProducts.length} SKUs`,
+    });
+  }
+
+  if (performance.decliningSalesProducts.length > 0) {
+    const dec = performance.decliningSalesProducts[0];
+    insights.push({
+      id: 'rec-declining',
+      type: 'recommendation',
+      severity: 'info',
+      title: `Declining Sales Velocity on ${dec.item}`,
+      description: `Sales of ${dec.item} fell ${Math.abs(
+        dec.trendChangePct
+      )}% between the first half (${dec.firstHalfSold} units) and second half (${
+        dec.secondHalfSold
+      } units) of the selected period.`,
+      metricBadge: `${dec.trendChangePct}%`,
+    });
+  }
+
+  return insights;
+}
+
+export function computeRetailAnalytics(records = [], filterOrStore = 'ALL') {
+  const filters =
+    typeof filterOrStore === 'string'
+      ? { store: filterOrStore }
+      : filterOrStore || {};
+
+  const {
+    store = 'ALL',
+    category = 'ALL',
+    product = 'ALL',
+    startDate = '',
+    endDate = '',
+  } = filters;
+
+  const activeRecords = (records || []).filter((r) => {
+    if (store && store !== 'ALL' && r.store !== store) return false;
+    if (category && category !== 'ALL' && (r.category || 'General Retail') !== category) return false;
+    if (product && product !== 'ALL' && r.item !== product) return false;
+    if (startDate && r.date && r.date < startDate) return false;
+    if (endDate && r.date && r.date > endDate) return false;
+    return true;
+  });
+
+  if (!activeRecords.length) {
+    return {
+      kpis: {
+        totalUnitsSold: 0,
+        totalSold: 0,
+        totalRevenue: 0,
+        totalPurchaseCost: null,
+        grossProfit: null,
+        totalProfit: null,
+        profitMarginPct: null,
+        avgMarginPct: null,
+        avgSellingPrice: 0,
+        avgOrderValue: null,
+        aovType: 'unavailable',
+        totalProducts: 0,
+        uniqueProducts: 0,
+        unsoldProducts: null,
+        availableStock: null,
+        storeCount: 0,
+        hasCostData: false,
+        hasStockData: false,
+        hasDateData: false,
+        dateRange: { min: '', max: '' },
+      },
+      performance: {
+        bestSellingProduct: null,
+        worstSellingProduct: null,
+        highestRevenueProduct: null,
+        highestProfitProduct: null,
+        zeroSalesProducts: [],
+        decliningSalesProducts: [],
+        mostPopularCategory: null,
+        lossGeneratingProducts: [],
+      },
+      inventory: {
+        hasStockData: false,
+        currentAvailableStock: null,
+        unsoldInventoryUnits: null,
+        lowStockProducts: [],
+        unsoldProductsList: [],
+        fastMovingProducts: [],
+        slowMovingProducts: [],
+        restockRecommendations: [],
+        restockAssumptions: null,
+        statusBreakdown: [],
+      },
+      products: [],
+      top10BestSelling: [],
+      bottom10SlowMoving: [],
+      bestSellingProducts: [],
+      lowPerformingProducts: [],
+      unsoldItems: [],
+      restockRecommendations: [],
+      categories: [],
+      stores: [],
+      priceComparison: [],
+      dailyTrends: [],
+      weeklyTrends: [],
+      monthlyTrends: [],
+      periodComparison: null,
+      recentTransactions: [],
+      insights: [],
+    };
+  }
+
+  let totalRevenue = 0;
+  let totalUnitsSold = 0;
+  let totalPurchaseCost = 0;
+  let costCoveredRevenue = 0;
+  let hasAnyCostData = false;
+  let hasAnyStockData = false;
+  let hasAnyDateData = false;
+  let priceUnitsWeighted = 0;
+
+  const storeSet = new Set();
+  const orderTotals = new Map();
+  const latestStockByStoreProduct = new Map();
+  const productMap = new Map();
+  const categoryMap = new Map();
+  const storeMap = new Map();
+  const dailyMap = new Map();
+  const weeklyMap = new Map();
+  const monthlyMap = new Map();
+  const allDates = [];
+
+  for (const row of activeRecords) {
+    const itemKey = String(row.item || '').trim();
+    if (!itemKey) continue;
+    const storeKey = String(row.store || 'Default Store').trim();
+    const catKey = String(row.category || 'General Retail').trim();
+    const dateKey = String(row.date || '').trim();
+
+    storeSet.add(storeKey);
+    if (dateKey) {
+      hasAnyDateData = true;
+      allDates.push(dateKey);
+    }
+
+    const sold = Number(row.sold || 0);
+    const sellingPrice = Number(row.sellingPrice || 0);
+    const revenue =
+      row.revenue !== undefined && row.revenue !== null
+        ? Number(row.revenue)
+        : round2(sellingPrice * sold);
+
+    totalRevenue += revenue;
+    totalUnitsSold += sold;
+    if (sold > 0) {
+      priceUnitsWeighted += sellingPrice * sold;
+    }
+
+    const rowHasCost =
+      Boolean(row.hasCostData) ||
+      (row.purchasePrice !== null && row.purchasePrice !== undefined && Number.isFinite(Number(row.purchasePrice))) ||
+      (row.profit !== null && row.profit !== undefined && Number.isFinite(Number(row.profit)));
+
+    let rowCost = null;
+    let rowProfit = null;
+    if (rowHasCost) {
+      hasAnyCostData = true;
+      if (row.purchaseCost !== null && row.purchaseCost !== undefined && Number.isFinite(Number(row.purchaseCost))) {
+        rowCost = Number(row.purchaseCost);
+      } else if (row.purchasePrice !== null && row.purchasePrice !== undefined && Number.isFinite(Number(row.purchasePrice))) {
+        rowCost = round2(Number(row.purchasePrice) * sold);
+      } else if (row.profit !== null && row.profit !== undefined) {
+        rowCost = round2(revenue - Number(row.profit));
+      }
+      rowProfit =
+        row.profit !== null && row.profit !== undefined && Number.isFinite(Number(row.profit))
+          ? Number(row.profit)
+          : round2(revenue - (rowCost || 0));
+
+      totalPurchaseCost += rowCost || 0;
+      costCoveredRevenue += revenue;
+    }
+
+    if (row.orderId) {
+      const oid = String(row.orderId).trim();
+      orderTotals.set(oid, (orderTotals.get(oid) || 0) + revenue);
+    }
+
+    const rowHasStock =
+      Boolean(row.hasStock) ||
+      (row.stock !== null && row.stock !== undefined && Number.isFinite(Number(row.stock))) ||
+      (row.unsold !== null && row.unsold !== undefined && Number.isFinite(Number(row.unsold)));
+
+    if (rowHasStock) {
+      hasAnyStockData = true;
+      const spKey = `${storeKey}::${itemKey.toLowerCase()}`;
+      const existingSnap = latestStockByStoreProduct.get(spKey);
+      const rowStockVal =
+        row.stock !== null && row.stock !== undefined ? Number(row.stock) : Number(row.unsold || 0);
+      const rowUnsoldVal =
+        row.unsold !== null && row.unsold !== undefined ? Number(row.unsold) : rowStockVal;
+
+      if (!existingSnap || (dateKey && dateKey >= existingSnap.date)) {
+        latestStockByStoreProduct.set(spKey, {
+          store: storeKey,
+          item: itemKey,
+          sku: row.sku,
+          category: catKey,
+          date: dateKey,
+          stock: Math.max(0, rowStockVal),
+          unsold: Math.max(0, rowUnsoldVal),
+        });
+      }
+    }
+
+    if (!productMap.has(itemKey)) {
+      productMap.set(itemKey, {
+        item: itemKey,
+        sku: row.sku,
+        category: catKey,
+        sold: 0,
+        revenue: 0,
+        purchaseCost: 0,
+        profit: 0,
+        hasCostData: false,
+        priceSum: 0,
+        purchaseSum: 0,
+        costRowCount: 0,
+        rowCount: 0,
+        dateSales: new Map(),
+        storeBreakdown: new Map(),
+      });
+    }
+    const p = productMap.get(itemKey);
+    p.sold += sold;
+    p.revenue += revenue;
+    p.priceSum += sellingPrice;
+    p.rowCount += 1;
+    if (dateKey) {
+      p.dateSales.set(dateKey, (p.dateSales.get(dateKey) || 0) + sold);
+    }
+    if (rowHasCost) {
+      p.hasCostData = true;
+      p.purchaseCost += rowCost || 0;
+      p.profit += rowProfit || 0;
+      if (row.purchasePrice !== null && row.purchasePrice !== undefined) {
+        p.purchaseSum += Number(row.purchasePrice);
+        p.costRowCount += 1;
+      }
+    }
+
+    if (!p.storeBreakdown.has(storeKey)) {
+      p.storeBreakdown.set(storeKey, {
+        store: storeKey,
+        sellingPrice,
+        purchasePrice: row.purchasePrice ?? null,
+        sold: 0,
+        revenue: 0,
+        purchaseCost: 0,
+        profit: 0,
+        hasCostData: false,
+        stock: null,
+        unsold: null,
+        hasStock: false,
+        latestDate: dateKey,
+      });
+    }
+    const sb = p.storeBreakdown.get(storeKey);
+    sb.sold += sold;
+    sb.revenue += revenue;
+    if (rowHasCost) {
+      sb.hasCostData = true;
+      sb.purchaseCost += rowCost || 0;
+      sb.profit += rowProfit || 0;
+    }
+    if (!sb.latestDate || dateKey >= sb.latestDate) {
+      sb.sellingPrice = sellingPrice;
+      if (row.purchasePrice !== null && row.purchasePrice !== undefined) {
+        sb.purchasePrice = Number(row.purchasePrice);
+      }
+      if (rowHasStock) {
+        sb.hasStock = true;
+        sb.stock = row.stock !== null && row.stock !== undefined ? Number(row.stock) : Number(row.unsold || 0);
+        sb.unsold = row.unsold !== null && row.unsold !== undefined ? Number(row.unsold) : sb.stock;
+      }
+      sb.latestDate = dateKey;
+    }
+
+    if (!categoryMap.has(catKey)) {
+      categoryMap.set(catKey, {
+        category: catKey,
+        revenue: 0,
+        purchaseCost: 0,
+        profit: 0,
+        hasCostData: false,
+        sold: 0,
+        productSet: new Set(),
+      });
+    }
+    const c = categoryMap.get(catKey);
+    c.revenue += revenue;
+    c.sold += sold;
+    c.productSet.add(itemKey);
+    if (rowHasCost) {
+      c.hasCostData = true;
+      c.purchaseCost += rowCost || 0;
+      c.profit += rowProfit || 0;
+    }
+
+    if (!storeMap.has(storeKey)) {
+      storeMap.set(storeKey, {
+        store: storeKey,
+        revenue: 0,
+        purchaseCost: 0,
+        profit: 0,
+        hasCostData: false,
+        sold: 0,
+        productSet: new Set(),
+        transactionCount: 0,
+      });
+    }
+    const s = storeMap.get(storeKey);
+    s.revenue += revenue;
+    s.sold += sold;
+    s.productSet.add(itemKey);
+    s.transactionCount += 1;
+    if (rowHasCost) {
+      s.hasCostData = true;
+      s.purchaseCost += rowCost || 0;
+      s.profit += rowProfit || 0;
+    }
+
+    const trendDate = dateKey || 'Undated';
+    if (!dailyMap.has(trendDate)) {
+      dailyMap.set(trendDate, {
+        label: trendDate,
+        date: trendDate,
+        revenue: 0,
+        purchaseCost: 0,
+        profit: 0,
+        sold: 0,
+      });
+    }
+    const dEntry = dailyMap.get(trendDate);
+    dEntry.revenue += revenue;
+    dEntry.sold += sold;
+    if (rowHasCost) {
+      dEntry.purchaseCost += rowCost || 0;
+      dEntry.profit += rowProfit || 0;
+    }
+
+    const weekKey = getIsoWeekLabel(trendDate);
+    if (!weeklyMap.has(weekKey)) {
+      weeklyMap.set(weekKey, {
+        label: weekKey,
+        sortKey: trendDate,
+        revenue: 0,
+        purchaseCost: 0,
+        profit: 0,
+        sold: 0,
+      });
+    }
+    const wEntry = weeklyMap.get(weekKey);
+    wEntry.revenue += revenue;
+    wEntry.sold += sold;
+    if (rowHasCost) {
+      wEntry.purchaseCost += rowCost || 0;
+      wEntry.profit += rowProfit || 0;
+    }
+
+    const mSortKey = getMonthKey(trendDate);
+    const mLabel = getMonthLabel(trendDate);
+    if (!monthlyMap.has(mSortKey)) {
+      monthlyMap.set(mSortKey, {
+        label: mLabel,
+        sortKey: mSortKey,
+        revenue: 0,
+        purchaseCost: 0,
+        profit: 0,
+        sold: 0,
+      });
+    }
+    const mEntry = monthlyMap.get(mSortKey);
+    mEntry.revenue += revenue;
+    mEntry.sold += sold;
+    if (rowHasCost) {
+      mEntry.purchaseCost += rowCost || 0;
+      mEntry.profit += rowProfit || 0;
+    }
+  }
+
+  allDates.sort();
+  const minDate = allDates[0] || '';
+  const maxDate = allDates[allDates.length - 1] || '';
+  let observedDaysSpan = 1;
+  if (minDate && maxDate) {
+    const ms = new Date(`${maxDate}T00:00:00`).getTime() - new Date(`${minDate}T00:00:00`).getTime();
+    if (Number.isFinite(ms) && ms >= 0) {
+      observedDaysSpan = Math.max(1, Math.round(ms / 86400000) + 1);
+    }
+  }
+
+  const uniqueDates = Array.from(new Set(allDates)).sort();
+  const midDateIdx = Math.floor(uniqueDates.length / 2);
+  const firstHalfDates = new Set(uniqueDates.slice(0, midDateIdx));
+  const secondHalfDates = new Set(uniqueDates.slice(midDateIdx));
+
+  let totalAvailableStock = hasAnyStockData ? 0 : null;
+  let totalUnsoldProducts = hasAnyStockData ? 0 : null;
+  if (hasAnyStockData) {
+    for (const snap of latestStockByStoreProduct.values()) {
+      totalAvailableStock += snap.stock;
+      totalUnsoldProducts += snap.unsold;
+    }
+  }
+
+  const products = Array.from(productMap.values())
+    .map((p) => {
+      const storeRows = Array.from(p.storeBreakdown.values());
+      const prodHasStock = storeRows.some((sr) => sr.hasStock);
+      const availableStock = prodHasStock
+        ? storeRows.reduce((acc, s) => acc + (s.stock || 0), 0)
+        : null;
+      const unsold = prodHasStock
+        ? storeRows.reduce((acc, s) => acc + (s.unsold || 0), 0)
+        : null;
+
+      const avgSellingPrice =
+        p.sold > 0
+          ? round2(p.revenue / p.sold)
+          : p.rowCount > 0
+          ? round2(p.priceSum / p.rowCount)
+          : 0;
+      const avgPurchasePrice =
+        p.hasCostData && p.costRowCount > 0
+          ? round2(p.purchaseSum / p.costRowCount)
+          : p.hasCostData && p.sold > 0
+          ? round2(p.purchaseCost / p.sold)
+          : null;
+
+      const marginPct =
+        p.hasCostData && p.revenue > 0
+          ? Number(((p.profit / p.revenue) * 100).toFixed(1))
+          : null;
+
+      let firstHalfSold = 0;
+      let secondHalfSold = 0;
+      let trendChangePct = null;
+      if (uniqueDates.length >= 4) {
+        for (const [d, qty] of p.dateSales.entries()) {
+          if (firstHalfDates.has(d)) firstHalfSold += qty;
+          else if (secondHalfDates.has(d)) secondHalfSold += qty;
+        }
+        if (firstHalfSold > 0) {
+          trendChangePct = Number((((secondHalfSold - firstHalfSold) / firstHalfSold) * 100).toFixed(1));
+        }
+      }
+
+      const sortedByPrice = [...storeRows].sort((a, b) => a.sellingPrice - b.sellingPrice);
+      const lowestPriceStore = sortedByPrice[0] || null;
+      const highestPriceStore = sortedByPrice[sortedByPrice.length - 1] || null;
+
+      const dailyVelocity = p.sold / observedDaysSpan;
+      const targetCoverageDays = 14;
+      const targetStockQty = Math.ceil(dailyVelocity * targetCoverageDays);
+      const suggestedRestockQty =
+        prodHasStock && p.sold > 0
+          ? Math.max(0, targetStockQty - (availableStock || 0))
+          : 0;
+
+      return {
+        item: p.item,
+        sku: p.sku,
+        category: p.category,
+        sold: p.sold,
+        unsold,
+        availableStock,
+        hasStock: prodHasStock,
+        revenue: round2(p.revenue),
+        purchaseCost: p.hasCostData ? round2(p.purchaseCost) : null,
+        profit: p.hasCostData ? round2(p.profit) : null,
+        hasCostData: p.hasCostData,
+        avgSellingPrice,
+        avgPurchasePrice,
+        marginPct,
+        dailyVelocity: Number(dailyVelocity.toFixed(2)),
+        suggestedRestockQty,
+        firstHalfSold,
+        secondHalfSold,
+        trendChangePct,
+        storeCount: storeRows.length,
+        stores: storeRows,
+        lowestPriceStore,
+        highestPriceStore,
+      };
+    })
+    .sort((a, b) => b.revenue - a.revenue);
+
+  const top10BestSelling = [...products]
+    .filter((p) => p.sold > 0)
+    .sort((a, b) => b.sold - a.sold)
+    .slice(0, 10);
+
+  const bottom10SlowMoving = [...products]
+    .sort((a, b) => a.sold - b.sold || (b.unsold || 0) - (a.unsold || 0))
+    .slice(0, 10);
+
+  const zeroSalesProducts = products.filter((p) => p.sold === 0);
+  const decliningSalesProducts = products
+    .filter((p) => p.trendChangePct !== null && p.trendChangePct <= -15)
+    .sort((a, b) => a.trendChangePct - b.trendChangePct);
+
+  const lossGeneratingProducts = hasAnyCostData
+    ? products.filter((p) => p.hasCostData && p.profit < 0).sort((a, b) => a.profit - b.profit)
+    : [];
+
+  const bestSellingProduct = top10BestSelling[0] || products[0] || null;
+  const activeSoldProducts = products.filter((p) => p.sold > 0).sort((a, b) => a.sold - b.sold);
+  const worstSellingProduct = zeroSalesProducts[0] || activeSoldProducts[0] || null;
+  const highestRevenueProduct = products[0] || null;
+  const highestProfitProduct = hasAnyCostData
+    ? [...products].filter((p) => p.hasCostData).sort((a, b) => b.profit - a.profit)[0] || null
+    : null;
+
+  const lowStockProducts = hasAnyStockData
+    ? products
+        .filter((p) => p.hasStock && p.sold > 0 && (p.availableStock <= 20 || p.availableStock < p.sold * 0.35))
+        .sort((a, b) => (a.availableStock ?? 0) - (b.availableStock ?? 0) || b.sold - a.sold)
+    : [];
+
+  const restockRecommendations = hasAnyStockData
+    ? products
+        .filter(
+          (p) =>
+            p.hasStock &&
+            p.sold > 0 &&
+            (p.suggestedRestockQty > 0 || p.availableStock <= 20 || p.availableStock < p.sold * 0.35)
+        )
+        .map((p) => ({
+          ...p,
+          suggestedRestockQty: Math.max(
+            p.suggestedRestockQty,
+            Math.max(10, Math.ceil(p.sold * 0.5) - (p.availableStock || 0))
+          ),
+        }))
+        .sort((a, b) => (a.availableStock ?? 0) - (b.availableStock ?? 0) || b.sold - a.sold)
+        .slice(0, 10)
+    : [];
+
+  const unsoldItems = hasAnyStockData
+    ? products.filter((p) => p.sold === 0 || (p.unsold !== null && p.unsold > p.sold * 1.5))
+    : zeroSalesProducts;
+
+  const avgSoldPerProduct = products.length > 0 ? totalUnitsSold / products.length : 0;
+  const fastMovingProducts = products
+    .filter((p) => p.sold >= Math.max(1, avgSoldPerProduct))
+    .sort((a, b) => b.sold - a.sold);
+  const slowMovingProducts = products
+    .filter((p) => p.sold < Math.max(1, avgSoldPerProduct * 0.5))
+    .sort((a, b) => a.sold - b.sold);
+
+  const inventoryStatusBreakdown = hasAnyStockData
+    ? [
+        {
+          status: 'Healthy Stock',
+          count: products.filter(
+            (p) =>
+              p.hasStock &&
+              p.sold > 0 &&
+              (p.availableStock || 0) > 20 &&
+              (p.unsold || 0) <= p.sold * 1.5
+          ).length,
+          units: products
+            .filter(
+              (p) =>
+                p.hasStock &&
+                p.sold > 0 &&
+                (p.availableStock || 0) > 20 &&
+                (p.unsold || 0) <= p.sold * 1.5
+            )
+            .reduce((acc, p) => acc + (p.availableStock || 0), 0),
+        },
+        {
+          status: 'Low Stock (Restock)',
+          count: lowStockProducts.length,
+          units: lowStockProducts.reduce((acc, p) => acc + (p.availableStock || 0), 0),
+        },
+        {
+          status: 'Slow / Excess Unsold',
+          count: products.filter((p) => p.hasStock && p.sold > 0 && (p.unsold || 0) > p.sold * 1.5)
+            .length,
+          units: products
+            .filter((p) => p.hasStock && p.sold > 0 && (p.unsold || 0) > p.sold * 1.5)
+            .reduce((acc, p) => acc + (p.availableStock || 0), 0),
+        },
+        {
+          status: 'Zero Sales Stock',
+          count: zeroSalesProducts.length,
+          units: zeroSalesProducts.reduce((acc, p) => acc + (p.availableStock || 0), 0),
+        },
+      ]
+    : [];
+
+  const categories = Array.from(categoryMap.values())
+    .map((c) => ({
+      category: c.category,
+      revenue: round2(c.revenue),
+      purchaseCost: c.hasCostData ? round2(c.purchaseCost) : null,
+      profit: c.hasCostData ? round2(c.profit) : null,
+      hasCostData: c.hasCostData,
+      sold: c.sold,
+      productCount: c.productSet.size,
+      marginPct:
+        c.hasCostData && c.revenue > 0 ? Number(((c.profit / c.revenue) * 100).toFixed(1)) : null,
+    }))
+    .sort((a, b) => b.revenue - a.revenue);
+
+  const mostPopularCategory =
+    [...categories].sort((a, b) => b.sold - a.sold)[0] || categories[0] || null;
+
+  const stores = Array.from(storeMap.values())
+    .map((s) => {
+      let storeStock = hasAnyStockData ? 0 : null;
+      let storeUnsold = hasAnyStockData ? 0 : null;
+      if (hasAnyStockData) {
+        for (const snap of latestStockByStoreProduct.values()) {
+          if (snap.store === s.store) {
+            storeStock += snap.stock;
+            storeUnsold += snap.unsold;
+          }
+        }
+      }
+      return {
+        store: s.store,
+        revenue: round2(s.revenue),
+        purchaseCost: s.hasCostData ? round2(s.purchaseCost) : null,
+        profit: s.hasCostData ? round2(s.profit) : null,
+        hasCostData: s.hasCostData,
+        sold: s.sold,
+        productCount: s.productSet.size,
+        transactionCount: s.transactionCount,
+        availableStock: storeStock,
+        unsoldProducts: storeUnsold,
+        marginPct:
+          s.hasCostData && s.revenue > 0 ? Number(((s.profit / s.revenue) * 100).toFixed(1)) : null,
+      };
+    })
+    .sort((a, b) => b.revenue - a.revenue);
+
+  const priceComparison = products
+    .filter((p) => p.storeCount >= 1)
+    .map((p) => {
+      const spread =
+        p.lowestPriceStore && p.highestPriceStore
+          ? round2(p.highestPriceStore.sellingPrice - p.lowestPriceStore.sellingPrice)
+          : 0;
+      return {
+        item: p.item,
+        sku: p.sku,
+        category: p.category,
+        lowestStore: p.lowestPriceStore?.store || '—',
+        lowestPrice: p.lowestPriceStore?.sellingPrice || 0,
+        highestStore: p.highestPriceStore?.store || '—',
+        highestPrice: p.highestPriceStore?.sellingPrice || 0,
+        spread,
+        stores: p.stores,
+      };
+    })
+    .sort((a, b) => b.spread - a.spread || b.lowestPrice - a.lowestPrice);
+
+  const dailyTrends = Array.from(dailyMap.values())
+    .filter((d) => d.date !== 'Undated')
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((d) => ({
+      ...d,
+      revenue: round2(d.revenue),
+      purchaseCost: hasAnyCostData ? round2(d.purchaseCost) : null,
+      profit: hasAnyCostData ? round2(d.profit) : null,
+    }));
+
+  const weeklyTrends = Array.from(weeklyMap.values())
+    .filter((w) => w.label !== 'Undated')
+    .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+    .map((d) => ({
+      ...d,
+      revenue: round2(d.revenue),
+      purchaseCost: hasAnyCostData ? round2(d.purchaseCost) : null,
+      profit: hasAnyCostData ? round2(d.profit) : null,
+    }));
+
+  const monthlyTrends = Array.from(monthlyMap.values())
+    .filter((m) => m.sortKey !== 'Undated')
+    .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+    .map((d) => ({
+      ...d,
+      revenue: round2(d.revenue),
+      purchaseCost: hasAnyCostData ? round2(d.purchaseCost) : null,
+      profit: hasAnyCostData ? round2(d.profit) : null,
+    }));
+
+  let periodComparison = null;
+  if (monthlyTrends.length >= 2) {
+    const prev = monthlyTrends[monthlyTrends.length - 2];
+    const curr = monthlyTrends[monthlyTrends.length - 1];
+    periodComparison = {
+      basis: 'monthly',
+      previousLabel: prev.label,
+      currentLabel: curr.label,
+      previousRevenue: prev.revenue,
+      currentRevenue: curr.revenue,
+      previousProfit: prev.profit,
+      currentProfit: curr.profit,
+      previousSold: prev.sold,
+      currentSold: curr.sold,
+      revenueChangePct:
+        prev.revenue > 0 ? Number((((curr.revenue - prev.revenue) / prev.revenue) * 100).toFixed(1)) : null,
+      profitChangePct:
+        hasAnyCostData && prev.profit && prev.profit !== 0
+          ? Number((((curr.profit - prev.profit) / Math.abs(prev.profit)) * 100).toFixed(1))
+          : null,
+    };
+  } else if (dailyTrends.length >= 4) {
+    const mid = Math.floor(dailyTrends.length / 2);
+    const first = dailyTrends.slice(0, mid);
+    const second = dailyTrends.slice(mid);
+    const prevRev = round2(first.reduce((a, b) => a + b.revenue, 0));
+    const currRev = round2(second.reduce((a, b) => a + b.revenue, 0));
+    const prevProf = hasAnyCostData ? round2(first.reduce((a, b) => a + (b.profit || 0), 0)) : null;
+    const currProf = hasAnyCostData ? round2(second.reduce((a, b) => a + (b.profit || 0), 0)) : null;
+    periodComparison = {
+      basis: 'half-period',
+      previousLabel: `${first[0].date} to ${first[first.length - 1].date}`,
+      currentLabel: `${second[0].date} to ${second[second.length - 1].date}`,
+      previousRevenue: prevRev,
+      currentRevenue: currRev,
+      previousProfit: prevProf,
+      currentProfit: currProf,
+      previousSold: first.reduce((a, b) => a + b.sold, 0),
+      currentSold: second.reduce((a, b) => a + b.sold, 0),
+      revenueChangePct:
+        prevRev > 0 ? Number((((currRev - prevRev) / prevRev) * 100).toFixed(1)) : null,
+      profitChangePct:
+        hasAnyCostData && prevProf && prevProf !== 0
+          ? Number((((currProf - prevProf) / Math.abs(prevProf)) * 100).toFixed(1))
+          : null,
+    };
+  }
+
+  const finalGrossProfit = hasAnyCostData ? round2(totalRevenue - totalPurchaseCost) : null;
+  const finalPurchaseCost = hasAnyCostData ? round2(totalPurchaseCost) : null;
+  const finalMarginPct =
+    hasAnyCostData && costCoveredRevenue > 0 && totalRevenue > 0
+      ? Number(((finalGrossProfit / totalRevenue) * 100).toFixed(1))
+      : null;
+
+  const avgSellingPrice = totalUnitsSold > 0 ? round2(priceUnitsWeighted / totalUnitsSold) : 0;
+  let avgOrderValue = null;
+  let aovType = 'unavailable';
+  if (orderTotals.size > 0) {
+    const sumOrders = Array.from(orderTotals.values()).reduce((a, b) => a + b, 0);
+    avgOrderValue = round2(sumOrders / orderTotals.size);
+    aovType = 'order';
+  } else if (hasAnyDateData && activeRecords.length > 0) {
+    avgOrderValue = round2(totalRevenue / activeRecords.length);
+    aovType = 'transaction';
+  }
+
+  const restockAssumptions = hasAnyStockData
+    ? {
+        targetCoverageDays: 14,
+        observedDaysSpan,
+        formula: 'Suggested Restock = max(0, ceil(Daily Sales Velocity × 14 days) − Current Stock)',
+      }
+    : null;
+
+  const result = {
+    kpis: {
+      totalUnitsSold,
+      totalSold: totalUnitsSold,
+      totalRevenue: round2(totalRevenue),
+      totalPurchaseCost: finalPurchaseCost,
+      grossProfit: finalGrossProfit,
+      totalProfit: finalGrossProfit,
+      profitMarginPct: finalMarginPct,
+      avgMarginPct: finalMarginPct,
+      avgSellingPrice,
+      avgOrderValue,
+      aovType,
+      totalProducts: activeRecords.length,
+      uniqueProducts: products.length,
+      unsoldProducts: totalUnsoldProducts,
+      availableStock: totalAvailableStock,
+      storeCount: storeSet.size,
+      hasCostData: hasAnyCostData,
+      hasStockData: hasAnyStockData,
+      hasDateData: hasAnyDateData,
+      dateRange: { min: minDate, max: maxDate },
+    },
+    performance: {
+      bestSellingProduct,
+      worstSellingProduct,
+      highestRevenueProduct,
+      highestProfitProduct,
+      zeroSalesProducts,
+      decliningSalesProducts,
+      mostPopularCategory,
+      lossGeneratingProducts,
+    },
+    inventory: {
+      hasStockData: hasAnyStockData,
+      currentAvailableStock: totalAvailableStock,
+      unsoldInventoryUnits: totalUnsoldProducts,
+      lowStockProducts,
+      unsoldProductsList: unsoldItems,
+      fastMovingProducts,
+      slowMovingProducts,
+      restockRecommendations,
+      restockAssumptions,
+      statusBreakdown: inventoryStatusBreakdown,
+    },
+    products,
+    top10BestSelling,
+    bottom10SlowMoving,
+    bestSellingProducts: top10BestSelling.slice(0, 6),
+    lowPerformingProducts: bottom10SlowMoving.slice(0, 6),
+    unsoldItems,
+    restockRecommendations,
+    categories,
+    stores,
+    priceComparison,
+    dailyTrends,
+    weeklyTrends,
+    monthlyTrends,
+    periodComparison,
+    recentTransactions: [...activeRecords]
+      .sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.revenue - a.revenue)
+      .slice(0, 25),
+    allFilteredRecords: activeRecords,
+  };
+
+  result.insights = generateStructuredInsights(result);
+  return result;
+}
+
+export function exportAnalyticsCsv(products, fileName = 'RetailMind_Analytics_Report.csv') {
+  const headers = [
+    'SKU',
+    'Product Name',
+    'Category',
+    'Avg Selling Price',
+    'Avg Purchase Price',
+    'Units Sold',
+    'Unsold Products',
+    'Available Stock',
+    'Revenue',
+    'Purchase Cost',
+    'Gross Profit',
+    'Margin %',
+    'Lowest Price Store',
+    'Lowest Price',
+  ];
+
+  const rows = products.map((p) => [
+    p.sku,
+    `"${String(p.item).replace(/"/g, '""')}"`,
+    `"${String(p.category).replace(/"/g, '""')}"`,
+    p.avgSellingPrice,
+    p.avgPurchasePrice ?? 'N/A',
+    p.sold,
+    p.unsold ?? 'N/A',
+    p.availableStock ?? 'N/A',
+    p.revenue,
+    p.purchaseCost ?? 'N/A',
+    p.profit ?? 'N/A',
+    p.marginPct ?? 'N/A',
+    `"${String(p.lowestPriceStore?.store || '').replace(/"/g, '""')}"`,
+    p.lowestPriceStore?.sellingPrice ?? '',
+  ]);
+
+  const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  link.click();
+  URL.revokeObjectURL(url);
+}
