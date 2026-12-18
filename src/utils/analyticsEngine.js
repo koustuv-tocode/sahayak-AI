@@ -936,11 +936,12 @@ export function computeRetailAnalytics(records = [], filterOrStore = 'ALL') {
     };
   }
 
-  const finalGrossProfit = hasAnyCostData ? round2(totalRevenue - totalPurchaseCost) : null;
+  const finalGrossProfit = hasAnyCostData ? round2(costCoveredRevenue - totalPurchaseCost) : null;
   const finalPurchaseCost = hasAnyCostData ? round2(totalPurchaseCost) : null;
+  const partialCostData = hasAnyCostData && costCoveredRevenue < totalRevenue - 0.01;
   const finalMarginPct =
-    hasAnyCostData && costCoveredRevenue > 0 && totalRevenue > 0
-      ? Number(((finalGrossProfit / totalRevenue) * 100).toFixed(1))
+    hasAnyCostData && costCoveredRevenue > 0
+      ? Number(((finalGrossProfit / costCoveredRevenue) * 100).toFixed(1))
       : null;
 
   const avgSellingPrice = totalUnitsSold > 0 ? round2(priceUnitsWeighted / totalUnitsSold) : 0;
@@ -982,6 +983,7 @@ export function computeRetailAnalytics(records = [], filterOrStore = 'ALL') {
       availableStock: totalAvailableStock,
       storeCount: storeSet.size,
       hasCostData: hasAnyCostData,
+      partialCostData,
       hasStockData: hasAnyStockData,
       hasDateData: hasAnyDateData,
       dateRange: { min: minDate, max: maxDate },

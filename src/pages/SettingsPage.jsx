@@ -22,11 +22,20 @@ export default function SettingsPage() {
     updateUserProfile,
     signOutUser,
     isDemoMode,
+    isAuthenticated,
     stores,
+    retailers,
+    activeRetailerId,
+    selectActiveRetailer,
+    addAuthorizedRetailer,
     records,
     loadDemoDataset,
     clearAllData,
   } = useRetailData();
+
+  const [newStoreName, setNewStoreName] = useState('');
+  const [newStoreCity, setNewStoreCity] = useState('');
+  const [storeNotice, setStoreNotice] = useState('');
 
   const [profileForm, setProfileForm] = useState({
     name: user.name || '',
@@ -49,6 +58,23 @@ export default function SettingsPage() {
     updateUserProfile(profileForm);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 3000);
+  }
+
+  async function handleCreateRetailer(e) {
+    e.preventDefault();
+    if (!newStoreName.trim()) return;
+    setStoreNotice('');
+    try {
+      const created = await addAuthorizedRetailer(newStoreName.trim(), { city: newStoreCity.trim() });
+      if (created) {
+        setNewStoreName('');
+        setNewStoreCity('');
+        setStoreNotice(`Added store "${created.shopName}" to your authorized workspace.`);
+        setTimeout(() => setStoreNotice(''), 3500);
+      }
+    } catch (err) {
+      setStoreNotice(err.message || 'Unable to add store.');
+    }
   }
 
   return (
@@ -226,7 +252,11 @@ export default function SettingsPage() {
                       : 'bg-blue-50 text-blue-700'
                   }`}
                 >
-                  {healthInfo?.aiConfigured ? 'Configured (.env)' : 'Grounded Fallback'}
+                  {healthInfo?.ai?.geminiConfigured
+                    ? `Gemini (${healthInfo.ai.model})`
+                    : healthInfo?.ai?.openAiConfigured
+                    ? `OpenAI (${healthInfo.ai.model})`
+                    : 'Grounded Fallback'}
                 </span>
               </div>
             </div>
@@ -242,6 +272,55 @@ export default function SettingsPage() {
               </span>
             </div>
           </div>
+
+          {/* Authorized Multi-Store Management */}
+          {isAuthenticated && (
+            <div className="surface-card rounded-3xl p-6 space-y-4">
+              <h2 className="font-display text-base font-bold text-slate-900">
+                Authorized Store Profiles ({retailers.length})
+              </h2>
+              {storeNotice && (
+                <p className="rounded-xl border border-blue-100 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-800">
+                  {storeNotice}
+                </p>
+              )}
+              <div className="space-y-2 max-h-40 overflow-y-auto">
+                {retailers.map((r) => (
+                  <button
+                    key={r.retailerId}
+                    type="button"
+                    onClick={() => selectActiveRetailer(r.retailerId)}
+                    className={`w-full flex items-center justify-between rounded-xl border px-3 py-2 text-left text-xs transition ${
+                      activeRetailerId === r.retailerId
+                        ? 'border-blue-300 bg-blue-50 text-blue-900'
+                        : 'border-slate-100 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <span className="font-semibold truncate">{r.shopName}</span>
+                    <span className="text-[10px] font-medium opacity-75">
+                      {activeRetailerId === r.retailerId ? 'Active' : r.shopInfo?.city || 'Store'}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <form onSubmit={handleCreateRetailer} className="grid gap-2 sm:grid-cols-3">
+                <input
+                  type="text"
+                  required
+                  value={newStoreName}
+                  onChange={(e) => setNewStoreName(e.target.value)}
+                  placeholder="New store name"
+                  className="sm:col-span-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs focus:border-blue-500 focus:bg-white focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="accent-gradient rounded-xl px-3 py-2 text-xs font-semibold text-white"
+                >
+                  Add Store
+                </button>
+              </form>
+            </div>
+          )}
 
           {/* Dataset Controls */}
           <div className="surface-card rounded-3xl p-6 space-y-4">

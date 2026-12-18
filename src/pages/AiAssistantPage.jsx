@@ -12,6 +12,7 @@ import {
   User,
 } from 'lucide-react';
 import { useRetailData } from '../context/RetailDataContext';
+import { apiClient } from '../services/apiClient';
 import {
   askRetailAiAssistant,
   SUGGESTED_AI_QUESTIONS,
@@ -80,7 +81,16 @@ function createWelcomeSession(analytics) {
 }
 
 export default function AiAssistantPage() {
-  const { records, analytics, selectedStore, isDemoMode } = useRetailData();
+  const {
+    records,
+    analytics,
+    selectedStore,
+    selectedDatasetId,
+    isDemoMode,
+    isAuthenticated,
+    activeRetailerId,
+    backendStatus,
+  } = useRetailData();
   const location = useLocation();
   const chatContainerRef = useRef(null);
 
@@ -113,6 +123,35 @@ export default function AiAssistantPage() {
   }, [sessions]);
 
   useEffect(() => {
+    if (!isAuthenticated || backendStatus === 'demo-local') return;
+    let mounted = true;
+    apiClient
+      .getChatHistory(activeRetailerId || null)
+      .then((res) => {
+        if (!mounted || !Array.isArray(res?.conversations) || !res.conversations.length) return;
+        const hydrated = res.conversations.map((c) => ({
+          id: c.conversationId,
+          backendConversationId: c.conversationId,
+          title: c.title || 'Retail Analytics Session',
+          updatedAt: c.updatedAt || c.createdAt || new Date().toISOString(),
+          messages: (c.messages || []).map((m, idx) => ({
+            id: `${c.conversationId}-${idx}`,
+            role: m.role,
+            content: m.content,
+            sourceMode: m.provider || 'Grounded Data Engine',
+            highlights: m.highlights || [],
+          })),
+        }));
+        setSessions(hydrated);
+        setActiveSessionId(hydrated[0].id);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [isAuthenticated, backendStatus, activeRetailerId]);
+
+  useEffect(() => {
     if (chatContainerRef.current) {
       chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
     }
@@ -142,6 +181,10 @@ export default function AiAssistantPage() {
   }
 
   function deleteSession(id) {
+    const target = sessions.find((s) => s.id === id);
+    if (target?.backendConversationId && isAuthenticated && backendStatus !== 'demo-local') {
+      apiClient.deleteChatHistory(target.backendConversationId).catch(() => {});
+    }
     setSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== id);
       if (remaining.length === 0) {
@@ -192,6 +235,9 @@ export default function AiAssistantPage() {
         records,
         selectedStore,
         history: currentHistory,
+        conversationId: activeSession?.backendConversationId || null,
+        retailerId: activeRetailerId || null,
+        datasetId: selectedDatasetId || null,
       });
 
       const assistantMsg = {
@@ -207,6 +253,7 @@ export default function AiAssistantPage() {
           s.id === activeSession.id
             ? {
                 ...s,
+                backendConversationId: reply.conversationId || s.backendConversationId || null,
                 updatedAt: new Date().toISOString(),
                 messages: [...s.messages, assistantMsg],
               }

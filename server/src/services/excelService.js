@@ -1,12 +1,77 @@
+import crypto from 'crypto';
 import * as XLSX from 'xlsx';
 
 export const ALLOWED_EXTENSIONS = ['.xlsx', '.xls', '.csv'];
+export const ALLOWED_MIME_TYPES = [
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel',
+  'application/msexcel',
+  'application/x-msexcel',
+  'application/x-ms-excel',
+  'application/x-excel',
+  'application/xls',
+  'application/x-xls',
+  'text/csv',
+  'application/csv',
+  'text/x-csv',
+  'text/plain',
+  'application/octet-stream',
+];
+
+export function computeFileHash(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+export function validateMimeType(mimeType, fileName = '') {
+  if (!mimeType) return validateFileExtension(fileName);
+  const lower = String(mimeType).toLowerCase().split(';')[0].trim();
+  if (ALLOWED_MIME_TYPES.includes(lower)) return true;
+  // Allow browser ambiguity only if extension is strictly valid
+  if (validateFileExtension(fileName) && (lower.includes('sheet') || lower.includes('excel') || lower.includes('csv'))) {
+    return true;
+  }
+  return false;
+}
+
+export function normalizeProductName(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+export function normalizeCategory(value) {
+  const cleaned = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!cleaned) return 'General Retail';
+  return cleaned
+    .toLowerCase()
+    .replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+}
+
+export function extractUnitSize(text) {
+  const str = String(text ?? '');
+  const match = str.match(
+    /\b(\d+(?:\.\d+)?\s*(?:ml|l|ltr|litre|liter|g|gm|gms|gram|grams|kg|kgs|oz|lb|lbs|pack|pcs|pc|units?|ct|box|pair|pairs|cm|mm|m|inch|in))\b/i
+  );
+  if (!match) return '';
+  return match[1].toLowerCase().replace(/\s+/g, '').replace(/^(litre|liter|ltr)s?$/, 'l').replace(/^(gms|gram|grams)$/, 'g');
+}
+
+export function normalizeComparisonKey(name, unitSize = '') {
+  const base = String(name || '')
+    .toLowerCase()
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ml|l|ltr|litre|liter|g|gm|gms|gram|grams|kg|kgs|oz|lb|lbs|pack|pcs|pc|units?|ct|box|pair|pairs)\b/gi, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const unit = String(unitSize || extractUnitSize(name) || '').toLowerCase().replace(/\s+/g, '');
+  return unit ? `${base}::${unit}` : base;
+}
 
 export const STANDARD_SCHEMA_FIELDS = [
   { key: 'store', label: 'Retailer / Shop Name', required: false },
   { key: 'sku', label: 'Product ID / SKU', required: false },
   { key: 'item', label: 'Product Name', required: true },
   { key: 'category', label: 'Category', required: false },
+  { key: 'unitSize', label: 'Unit / Package Size', required: false },
   { key: 'purchasePrice', label: 'Purchase Price', required: false },
   { key: 'sellingPrice', label: 'Selling Price', required: true },
   { key: 'sold', label: 'Quantity Sold', required: true },
@@ -35,6 +100,10 @@ export const COLUMN_ALIASES = {
   category: [
     'category', 'product category', 'item category', 'cat', 'dept', 'department',
     'group', 'segment', 'type', 'division',
+  ],
+  unitSize: [
+    'unit size', 'unit_size', 'package size', 'package_size', 'pack size', 'pack_size',
+    'unit', 'uom', 'size', 'weight', 'volume', 'net weight', 'variant',
   ],
   purchasePrice: [
     'purchase price', 'purchase_price', 'purchaseprice', 'cost price', 'cost_price',
@@ -320,18 +389,38 @@ export function parseRowsWithMapping({
   const records = [];
   const seenSignatures = new Set();
   const warnings = [];
+  const invalidRows = [];
   let duplicatesRemoved = 0;
   let emptyCellsHandled = 0;
   let invalidRowCount = 0;
 
+  const pushInvalidRow = (rowNumber, reason, rowArr) => {
+    invalidRowCount++;
+    if (invalidRows.length < 100) {
+      const rawValues = {};
+      headers.forEach((h, i) => {
+        if (rowArr[i] !== '' && rowArr[i] !== undefined) rawValues[h] = rowArr[i];
+      });
+      invalidRows.push({ rowNumber, reason, rawValues });
+    }
+    if (warnings.length < 8) {
+      warnings.push(`Row ${rowNumber}: ${reason}`);
+    }
+  };
+
   for (let r = 0; r < rawRows.length; r++) {
     const row = rawRows[r];
+    const rowNum = r + 1;
     if (!Array.isArray(row) || row.every((c) => String(c ?? '').trim() === '')) continue;
 
     const rawItem =
-      resolvedMapping.item !== undefined ? String(row[resolvedMapping.item] ?? '').trim() : '';
+      resolvedMapping.item !== undefined ? normalizeProductName(row[resolvedMapping.item]) : '';
 
-    if (!rawItem || /^(total|grand total|subtotal|summary)$/i.test(rawItem)) {
+    if (!rawItem) {
+      pushInvalidRow(rowNum, 'Missing required Product Name.', row);
+      continue;
+    }
+    if (/^(total|grand total|subtotal|summary)$/i.test(rawItem)) {
       continue;
     }
 
@@ -349,12 +438,19 @@ export function parseRowsWithMapping({
             .toUpperCase()
             .replace(/[^A-Z0-9]+/g, '-')
             .replace(/^-|-$/g, '')
-            .slice(0, 14) || `SKU-${r + 1}`;
+            .slice(0, 14) || `SKU-${rowNum}`;
 
     const category =
       resolvedMapping.category !== undefined && String(row[resolvedMapping.category] ?? '').trim()
-        ? String(row[resolvedMapping.category]).trim()
+        ? normalizeCategory(row[resolvedMapping.category])
         : 'General Retail';
+
+    const unitSizeRaw =
+      resolvedMapping.unitSize !== undefined && String(row[resolvedMapping.unitSize] ?? '').trim()
+        ? String(row[resolvedMapping.unitSize]).trim().toLowerCase()
+        : '';
+    const unitSize = unitSizeRaw || extractUnitSize(rawItem);
+    const normalizedKey = normalizeComparisonKey(rawItem, unitSize);
 
     const store =
       resolvedMapping.store !== undefined && String(row[resolvedMapping.store] ?? '').trim()
@@ -366,9 +462,19 @@ export function parseRowsWithMapping({
         ? String(row[resolvedMapping.orderId]).trim()
         : '';
 
-    const parsedDate =
-      resolvedMapping.date !== undefined ? parseDateValue(row[resolvedMapping.date]) : '';
+    const rawDateCell = resolvedMapping.date !== undefined ? row[resolvedMapping.date] : '';
+    const parsedDate = resolvedMapping.date !== undefined ? parseDateValue(rawDateCell) : '';
+    if (resolvedMapping.date !== undefined && String(rawDateCell ?? '').trim() !== '' && !parsedDate) {
+      if (warnings.length < 8) {
+        warnings.push(`Row ${rowNum}: Unrecognized date value "${rawDateCell}" for "${rawItem}".`);
+      }
+    }
     const date = parsedDate || defaultDate || '';
+
+    const rawSoldStr = resolvedMapping.sold !== undefined ? String(row[resolvedMapping.sold] ?? '').trim() : '';
+    const rawSellStr = resolvedMapping.sellingPrice !== undefined ? String(row[resolvedMapping.sellingPrice] ?? '').trim() : '';
+    const rawPurchaseStr = resolvedMapping.purchasePrice !== undefined ? String(row[resolvedMapping.purchasePrice] ?? '').trim() : '';
+    const rawStockStr = resolvedMapping.stock !== undefined ? String(row[resolvedMapping.stock] ?? '').trim() : '';
 
     let sold = resolvedMapping.sold !== undefined ? parseNumeric(row[resolvedMapping.sold]) : NaN;
     let sellingPrice =
@@ -388,6 +494,22 @@ export function parseRowsWithMapping({
     const unsoldCol =
       resolvedMapping.unsold !== undefined ? parseNumeric(row[resolvedMapping.unsold]) : NaN;
 
+    // Flag explicitly non-numeric text values in numeric columns instead of silently coercing
+    if (rawSoldStr && Number.isNaN(sold)) {
+      pushInvalidRow(rowNum, `Invalid non-numeric Quantity Sold "${rawSoldStr}" for "${rawItem}".`, row);
+      continue;
+    }
+    if (rawSellStr && Number.isNaN(sellingPrice)) {
+      pushInvalidRow(rowNum, `Invalid non-numeric Selling Price "${rawSellStr}" for "${rawItem}".`, row);
+      continue;
+    }
+    if (rawPurchaseStr && Number.isNaN(purchasePrice) && warnings.length < 8) {
+      warnings.push(`Row ${rowNum}: Non-numeric Purchase Price "${rawPurchaseStr}" ignored for "${rawItem}".`);
+    }
+    if (rawStockStr && Number.isNaN(stockCol) && warnings.length < 8) {
+      warnings.push(`Row ${rowNum}: Non-numeric Stock "${rawStockStr}" ignored for "${rawItem}".`);
+    }
+
     // Derive sold or sellingPrice only when one is missing and Total Revenue is provided
     if (Number.isNaN(sold) && !Number.isNaN(revenueCol) && !Number.isNaN(sellingPrice) && sellingPrice > 0) {
       sold = Math.round(revenueCol / sellingPrice);
@@ -400,10 +522,7 @@ export function parseRowsWithMapping({
     if (Number.isNaN(sellingPrice)) sellingPrice = 0;
 
     if (sold < 0 || sellingPrice < 0) {
-      invalidRowCount++;
-      if (warnings.length < 5) {
-        warnings.push(`Row ${r + 1}: Negative quantity sold or selling price skipped for "${rawItem}".`);
-      }
+      pushInvalidRow(rowNum, `Negative quantity sold (${sold}) or selling price (${sellingPrice}) for "${rawItem}".`, row);
       continue;
     }
 
@@ -471,6 +590,8 @@ export function parseRowsWithMapping({
       orderId,
       sku,
       item: rawItem,
+      normalizedKey,
+      unitSize,
       category,
       sellingPrice: cleanSellingPrice,
       purchasePrice: cleanPurchasePrice,
@@ -531,6 +652,7 @@ export function parseRowsWithMapping({
     duplicatesRemoved,
     emptyCellsHandled,
     invalidRowCount,
+    invalidRows,
     warnings,
     hasPurchasePriceData,
     hasStockData,

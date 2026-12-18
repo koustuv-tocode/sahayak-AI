@@ -25,6 +25,15 @@ export function RetailDataProvider({ children }) {
   const [isDemoMode, setIsDemoMode] = useState(true);
   const [selectedStore, setSelectedStore] = useState('ALL');
   const [backendStatus, setBackendStatus] = useState('checking');
+  const [aiStatus, setAiStatus] = useState({ configured: false, activeProvider: 'fallback' });
+  const [retailers, setRetailers] = useState([]);
+  const [activeRetailerId, setActiveRetailerId] = useState(() => {
+    try {
+      return localStorage.getItem('retailmind_active_retailer') || '';
+    } catch {
+      return '';
+    }
+  });
   const [user, setUser] = useState(() => {
     try {
       const saved = localStorage.getItem('retailmind_user');
@@ -34,20 +43,22 @@ export function RetailDataProvider({ children }) {
     }
   });
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
-    return Boolean(localStorage.getItem('retailmind_user'));
+    return Boolean(localStorage.getItem('retailmind_token'));
   });
 
-  const syncUserDatasetsFromBackend = useCallback(async () => {
+  const syncUserDatasetsFromBackend = useCallback(async ({ fallbackToEmpty = false } = {}) => {
     try {
       const res = await apiClient.getUploads();
       if (Array.isArray(res?.datasets) && res.datasets.length > 0) {
         const hydratedFiles = res.datasets.map((ds) => ({
-          id: ds._id,
-          backendId: ds._id,
-          fileName: ds.fileName,
+          id: ds._id || ds.datasetId,
+          backendId: ds._id || ds.datasetId,
+          retailerId: ds.retailerId || '',
+          fileName: ds.fileName || ds.originalFilename,
           fileSize: ds.fileSize || 0,
           sheetName: ds.sheetName || 'Sheet1',
-          uploadedAt: ds.createdAt || new Date().toISOString(),
+          status: ds.status || 'ready',
+          uploadedAt: ds.uploadDate || ds.createdAt || new Date().toISOString(),
           headers: ds.headers || [],
           columnMapping: ds.columnMapping || {},
           stores: [
@@ -70,6 +81,8 @@ export function RetailDataProvider({ children }) {
             totalRowsParsed: ds.rowCount || (ds.records?.length ?? 0),
             duplicatesRemoved: ds.duplicatesRemoved || 0,
             emptyCellsHandled: ds.emptyCellsHandled || 0,
+            invalidRowCount: ds.invalidRowCount || 0,
+            invalidRows: ds.invalidRows || [],
             warnings: ds.warnings || [],
             hasCostData: Boolean(ds.hasPurchasePriceData),
             hasStockData: Boolean(ds.hasStockData),
@@ -78,7 +91,7 @@ export function RetailDataProvider({ children }) {
           },
           records: (ds.records || []).map((r, idx) => ({
             ...r,
-            id: `${ds._id}-${idx}`,
+            id: `${ds._id || ds.datasetId}-${idx}`,
             sourceFile: ds.fileName,
           })),
           recordCount: ds.rowCount || (ds.records?.length ?? 0),
@@ -90,21 +103,63 @@ export function RetailDataProvider({ children }) {
         setIsDemoMode(false);
         setSelectedDatasetId('ALL');
         setSelectedStore('ALL');
+      } else if (fallbackToEmpty) {
+        setUploadedFiles([]);
+        setRecords([]);
+        setStores([]);
+        setIsDemoMode(false);
+        setSelectedDatasetId('ALL');
+        setSelectedStore('ALL');
       }
     } catch {
-      // Backend offline or empty; keep local state
+      // Backend offline or error; keep current state
     }
+  }, []);
+
+  useEffect(() => {
+    const handleAuthExpired = () => {
+      localStorage.removeItem('retailmind_token');
+      localStorage.removeItem('retailmind_user');
+      localStorage.removeItem('retailmind_active_retailer');
+      setUser(DEFAULT_USER);
+      setIsAuthenticated(false);
+      setRetailers([]);
+      setActiveRetailerId('');
+    };
+    window.addEventListener('retailmind:auth-expired', handleAuthExpired);
+    return () => window.removeEventListener('retailmind:auth-expired', handleAuthExpired);
   }, []);
 
   useEffect(() => {
     let mounted = true;
     apiClient
       .getHealth()
-      .then((res) => {
+      .then(async (res) => {
         if (!mounted) return;
         setBackendStatus(res?.mongoConnected ? 'connected-mongo' : 'connected-memory');
+        if (res?.ai) setAiStatus(res.ai);
+
         if (localStorage.getItem('retailmind_token')) {
-          syncUserDatasetsFromBackend();
+          try {
+            const me = await apiClient.getMe();
+            if (!mounted) return;
+            if (me?.user) {
+              setUser(me.user);
+              setIsAuthenticated(true);
+              localStorage.setItem('retailmind_user', JSON.stringify(me.user));
+            }
+            if (Array.isArray(me?.retailers)) {
+              setRetailers(me.retailers);
+              const preferred = me.user?.activeRetailerId || me.retailers[0]?.retailerId || '';
+              if (preferred) {
+                setActiveRetailerId(preferred);
+                localStorage.setItem('retailmind_active_retailer', preferred);
+              }
+            }
+            await syncUserDatasetsFromBackend({ fallbackToEmpty: false });
+          } catch {
+            // Token verification failure handled by auth-expired event
+          }
         }
       })
       .catch(() => {
@@ -304,46 +359,87 @@ export function RetailDataProvider({ children }) {
     setSelectedStore('ALL');
   }
 
-  function signInUser(userPayload, token) {
+  function signInUser(userPayload, token, retailerList = []) {
     setUser(userPayload);
-    setIsAuthenticated(true);
+    setIsAuthenticated(Boolean(token));
     localStorage.setItem('retailmind_user', JSON.stringify(userPayload));
     if (token) {
       localStorage.setItem('retailmind_token', token);
+      if (Array.isArray(retailerList) && retailerList.length > 0) {
+        setRetailers(retailerList);
+        const preferred = userPayload.activeRetailerId || retailerList[0]?.retailerId || '';
+        setActiveRetailerId(preferred);
+        if (preferred) localStorage.setItem('retailmind_active_retailer', preferred);
+      }
+      // Production isolation: do NOT show hardcoded demo data as a real retailer's data
+      setUploadedFiles([]);
+      setRecords([]);
+      setStores([]);
+      setIsDemoMode(false);
+      setSelectedDatasetId('ALL');
+      setSelectedStore('ALL');
+      syncUserDatasetsFromBackend({ fallbackToEmpty: true });
     } else {
       localStorage.removeItem('retailmind_token');
-    }
-    // Isolate private datasets per retailer on login
-    const fresh = generateDemoRetailDataset();
-    setStores(fresh.stores);
-    setRecords(fresh.records);
-    setUploadedFiles([]);
-    setIsDemoMode(true);
-    setSelectedDatasetId('ALL');
-    setSelectedStore('ALL');
-    if (token) {
-      syncUserDatasetsFromBackend();
+      localStorage.removeItem('retailmind_active_retailer');
+      setRetailers([]);
+      setActiveRetailerId('');
+      loadDemoDataset();
     }
   }
 
   function signOutUser() {
+    if (localStorage.getItem('retailmind_token')) {
+      apiClient.logout().catch(() => {});
+    }
     setUser(DEFAULT_USER);
     setIsAuthenticated(false);
+    setRetailers([]);
+    setActiveRetailerId('');
     localStorage.removeItem('retailmind_user');
     localStorage.removeItem('retailmind_token');
+    localStorage.removeItem('retailmind_active_retailer');
     loadDemoDataset();
+  }
+
+  async function addAuthorizedRetailer(shopName, shopInfo = {}) {
+    const res = await apiClient.createRetailer({ shopName, shopInfo });
+    if (res?.retailer) {
+      setRetailers((prev) => [...prev, res.retailer]);
+      return res.retailer;
+    }
+    return null;
+  }
+
+  function selectActiveRetailer(retailerId) {
+    setActiveRetailerId(retailerId);
+    if (retailerId) {
+      localStorage.setItem('retailmind_active_retailer', retailerId);
+    } else {
+      localStorage.removeItem('retailmind_active_retailer');
+    }
+    if (localStorage.getItem('retailmind_token')) {
+      apiClient.updateMe({ activeRetailerId: retailerId }).catch(() => {});
+    }
   }
 
   function updateUserProfile(updates) {
     const updated = { ...user, ...updates };
     setUser(updated);
     localStorage.setItem('retailmind_user', JSON.stringify(updated));
+    if (localStorage.getItem('retailmind_token')) {
+      apiClient.updateMe({ name: updates.name, storeName: updates.storeName }).catch(() => {});
+    }
   }
 
   return (
     <RetailDataContext.Provider
       value={{
         stores,
+        retailers,
+        activeRetailerId,
+        selectActiveRetailer,
+        addAuthorizedRetailer,
         records: datasetScopedRecords,
         allRecords: records,
         uploadedFiles,
@@ -355,11 +451,13 @@ export function RetailDataProvider({ children }) {
         analytics,
         globalAnalytics,
         backendStatus,
+        aiStatus,
         user,
         isAuthenticated,
         addUploadedWorkbook,
         removeUploadedFile,
         reanalyseUploadedFile,
+        syncUserDatasetsFromBackend,
         loadDemoDataset,
         clearAllData,
         signInUser,

@@ -27,7 +27,7 @@ import { apiClient } from '../../services/apiClient';
 import { useRetailData } from '../../context/RetailDataContext';
 
 export default function SpreadsheetUploadMapper({ onAnalysisComplete }) {
-  const { addUploadedWorkbook, backendStatus, isDemoMode, loadDemoDataset } = useRetailData();
+  const { addUploadedWorkbook, backendStatus, isAuthenticated, activeRetailerId, isDemoMode, loadDemoDataset } = useRetailData();
   const fileInputRef = useRef(null);
 
   const [isDragging, setIsDragging] = useState(false);
@@ -110,12 +110,22 @@ export default function SpreadsheetUploadMapper({ onAnalysisComplete }) {
 
       setProgress({ pct: 75, label: 'Calculating sales, profit & inventory metrics...', active: true });
       let backendId = null;
-      if (backendStatus !== 'demo-local' && pendingFile) {
+      if (backendStatus !== 'demo-local' && isAuthenticated && pendingFile) {
         try {
-          const res = await apiClient.uploadSpreadsheet(pendingFile, storeNameInput, columnMapping);
-          backendId = res?.dataset?._id || null;
-        } catch {
-          // Proceed cleanly with local analysis if backend upload fails
+          const res = await apiClient.uploadSpreadsheet(
+            pendingFile,
+            storeNameInput,
+            columnMapping,
+            activeRetailerId || null
+          );
+          backendId = res?.dataset?._id || res?.dataset?.datasetId || null;
+        } catch (uploadErr) {
+          if (uploadErr.code === 'DUPLICATE_DATASET') {
+            setErrorMsg(uploadErr.message);
+            setProgress({ pct: 0, label: '', active: false });
+            return;
+          }
+          // Proceed cleanly with local analysis if backend upload fails transiently
         }
       }
 

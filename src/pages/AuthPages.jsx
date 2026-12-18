@@ -18,7 +18,7 @@ export function LoginPage() {
     setLoading(true);
     try {
       const res = await apiClient.login(form);
-      signInUser(res.user, res.token);
+      signInUser(res.user, res.token, res.retailers || (res.retailer ? [res.retailer] : []));
       navigate('/dashboard');
     } catch (err) {
       // If backend isn't running, allow demo sign-in gracefully with clear notice
@@ -160,7 +160,7 @@ export function RegisterPage() {
     setLoading(true);
     try {
       const res = await apiClient.register(form);
-      signInUser(res.user, res.token);
+      signInUser(res.user, res.token, res.retailers || (res.retailer ? [res.retailer] : []));
       navigate('/dashboard');
     } catch (err) {
       if (err.message?.toLowerCase().includes('fetch') || err.name === 'AbortError') {

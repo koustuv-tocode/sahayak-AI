@@ -43,6 +43,8 @@ export default function UploadPage() {
     loadDemoDataset,
     clearAllData,
     backendStatus,
+    isAuthenticated,
+    activeRetailerId,
   } = useRetailData();
 
   const fileInputRef = useRef(null);
@@ -89,15 +91,31 @@ export default function UploadPage() {
 
       for (const file of files) {
         const parsed = await parseRetailWorkbook(file, { storeName: storeNameInput });
-        addUploadedWorkbook(parsed);
+        let backendDatasetId = null;
+
+        // Persist to backend database when authenticated & API is reachable
+        if (backendStatus !== 'demo-local' && isAuthenticated) {
+          try {
+            const res = await apiClient.uploadSpreadsheet(
+              file,
+              storeNameInput,
+              null,
+              activeRetailerId || null
+            );
+            backendDatasetId = res?.dataset?._id || res?.dataset?.datasetId || null;
+          } catch (uploadErr) {
+            if (uploadErr.code === 'DUPLICATE_DATASET') {
+              setErrorMsg(uploadErr.message);
+              setProcessingStatus({ state: 'error', message: '' });
+              return;
+            }
+          }
+        }
+
+        addUploadedWorkbook(parsed, backendDatasetId);
         importedCount += 1;
         totalRows += parsed.records.length;
         lastFileName = parsed.fileName;
-
-        // Non-blocking backend persistence when Express API is reachable
-        if (backendStatus !== 'demo-local') {
-          apiClient.uploadSpreadsheet(file, storeNameInput).catch(() => {});
-        }
       }
 
       setSelectedPreviewFile(lastFileName);

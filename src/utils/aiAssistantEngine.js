@@ -417,21 +417,43 @@ export function answerFromRetailData(question, records = [], filterOrStore = 'AL
   };
 }
 
-export async function askRetailAiAssistant({ question, records, selectedStore, history = [] }) {
+export async function askRetailAiAssistant({
+  question,
+  records,
+  selectedStore,
+  history = [],
+  conversationId = null,
+  retailerId = null,
+  datasetId = null,
+}) {
   const analytics = computeRetailAnalytics(records, selectedStore);
   const context = buildCompactDatasetContext(records, analytics);
+  const filters =
+    selectedStore && typeof selectedStore === 'object'
+      ? selectedStore
+      : { store: selectedStore || 'ALL' };
 
   try {
     const response = await apiClient.chatWithAi({
       question,
       selectedStore,
-      history: history.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+      retailerId: retailerId || undefined,
+      datasetId: datasetId || undefined,
+      conversationId: conversationId || undefined,
+      filters,
+      history: history.slice(-8).map((m) => ({ role: m.role, content: m.content })),
       datasetContext: context,
     });
     if (response?.answer) {
       return {
         answer: response.answer,
-        sourceMode: response.provider ? `Backend AI (${response.provider})` : 'Backend Grounded AI',
+        sourceMode: response.provider
+          ? response.fallbackUsed
+            ? `Fallback (${response.provider})`
+            : response.provider
+          : 'Backend Grounded AI',
+        conversationId: response.conversationId || conversationId,
+        fallbackUsed: Boolean(response.fallbackUsed),
         highlights: response.highlights || [],
       };
     }

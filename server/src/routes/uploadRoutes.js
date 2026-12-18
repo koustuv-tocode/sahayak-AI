@@ -1,25 +1,48 @@
 import { Router } from 'express';
 import multer from 'multer';
-import { RetailDataset } from '../models/RetailDataset.js';
-import { isMongoConnected } from '../config/db.js';
+import { getDatabaseStatus } from '../config/db.js';
 import {
+  computeFileHash,
   parseRowsWithMapping,
   parseSpreadsheetBuffer,
   previewSpreadsheetBuffer,
+  validateFileExtension,
+  validateMimeType,
 } from '../services/excelService.js';
 import { analyzeSalesRecords } from '../services/salesAnalysisService.js';
+import {
+  countSalesRecords,
+  createDatasetWithRecords,
+  deleteDatasetById,
+  findDatasetByHash,
+  getDatasetById,
+  getSalesRecords,
+  listDatasets,
+  updateDatasetAfterRemap,
+} from '../services/dataStore.js';
+import { requireAuth, resolveAuthorizedRetailerScope } from '../middleware/authMiddleware.js';
 
 const router = Router();
+
+const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_MB || 15) * 1024 * 1024;
+
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024 },
+  limits: { fileSize: MAX_UPLOAD_BYTES },
+  fileFilter(_req, file, cb) {
+    if (!validateFileExtension(file.originalname)) {
+      const err = new Error(`Unsupported file format "${file.originalname}". Allowed formats: .xlsx, .xls, .csv.`);
+      err.status = 400;
+      return cb(err, false);
+    }
+    if (!validateMimeType(file.mimetype, file.originalname)) {
+      const err = new Error(`Invalid MIME type "${file.mimetype}" for spreadsheet upload.`);
+      err.status = 400;
+      return cb(err, false);
+    }
+    return cb(null, true);
+  },
 });
-
-const inMemoryDatasets = [];
-
-function getUserId(req) {
-  return req.user?.id || 'demo-retailer-01';
-}
 
 function parseMappingBody(rawMapping) {
   if (!rawMapping) return null;
@@ -31,222 +54,212 @@ function parseMappingBody(rawMapping) {
   }
 }
 
-router.get('/', async (req, res) => {
+// All dataset persistence routes strictly require authentication and retailer ownership checks
+router.use(requireAuth);
+
+router.get('/', async (req, res, next) => {
   try {
-    const userId = getUserId(req);
-    if (isMongoConnected()) {
-      const docs = await RetailDataset.find({ userId })
-        .select('-rawRows')
-        .sort({ createdAt: -1 })
-        .lean();
-      return res.json({ datasets: docs, mode: 'mongodb' });
-    }
-    const userDocs = inMemoryDatasets
-      .filter((d) => d.userId === userId)
-      .map(({ rawRows: _raw, ...rest }) => rest);
-    return res.json({ datasets: userDocs, mode: 'demo-memory' });
+    const scope = await resolveAuthorizedRetailerScope(req, req.query?.retailerId, { allowAll: true });
+    if (!scope.ok) return res.status(scope.status).json({ error: scope.error });
+
+    const includeRecords = String(req.query?.includeRecords || 'true').toLowerCase() !== 'false';
+    const datasets = await listDatasets({
+      retailerIds: scope.retailerIds,
+      userId: req.user.id,
+      includeRecords,
+    });
+    return res.json({
+      datasets,
+      retailerId: scope.retailerId,
+      mode: getDatabaseStatus().mode,
+    });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return next(err);
   }
 });
 
-router.post('/preview', upload.single('file'), async (req, res) => {
+router.post('/preview', upload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No spreadsheet file uploaded for preview.' });
     }
     const preview = previewSpreadsheetBuffer(req.file.buffer, req.file.originalname);
-    return res.json(preview);
+    return res.json({
+      ...preview,
+      fileHash: computeFileHash(req.file.buffer),
+      fileSize: req.file.size,
+      mimeType: req.file.mimetype,
+    });
   } catch (err) {
-    return res.status(400).json({ error: err.message || 'Failed to preview spreadsheet.' });
+    err.status = err.status || 400;
+    return next(err);
   }
 });
 
-router.get('/:id', async (req, res) => {
+router.get('/:id', async (req, res, next) => {
   try {
-    const userId = getUserId(req);
-    const { id } = req.params;
-    if (isMongoConnected()) {
-      const doc = await RetailDataset.findOne({ _id: id, userId }).lean();
-      if (!doc) return res.status(404).json({ error: 'Dataset not found.' });
-      return res.json({ dataset: doc, analytics: analyzeSalesRecords(doc.records || []) });
+    const scope = await resolveAuthorizedRetailerScope(req, null, { allowAll: true });
+    if (!scope.ok) return res.status(scope.status).json({ error: scope.error });
+
+    const doc = await getDatasetById(req.params.id, { includeRecords: true });
+    if (!doc || !scope.retailerIds.includes(doc.retailerId)) {
+      return res.status(404).json({ error: 'Dataset not found.' });
     }
-    const doc = inMemoryDatasets.find((d) => d._id === id && d.userId === userId);
-    if (!doc) return res.status(404).json({ error: 'Dataset not found.' });
     return res.json({ dataset: doc, analytics: analyzeSalesRecords(doc.records || []) });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return next(err);
   }
 });
 
-router.post('/', upload.single('file'), async (req, res) => {
+router.get('/:id/records', async (req, res, next) => {
+  try {
+    const scope = await resolveAuthorizedRetailerScope(req, null, { allowAll: true });
+    if (!scope.ok) return res.status(scope.status).json({ error: scope.error });
+
+    const doc = await getDatasetById(req.params.id, { includeRecords: false });
+    if (!doc || !scope.retailerIds.includes(doc.retailerId)) {
+      return res.status(404).json({ error: 'Dataset not found.' });
+    }
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit || 100)));
+    const page = Math.max(1, Number(req.query.page || 1));
+    const skip = (page - 1) * limit;
+
+    const [records, total] = await Promise.all([
+      getSalesRecords({
+        retailerIds: [doc.retailerId],
+        datasetId: doc.datasetId,
+        category: req.query.category,
+        startDate: req.query.startDate,
+        endDate: req.query.endDate,
+        limit,
+        skip,
+      }),
+      countSalesRecords({ retailerIds: [doc.retailerId], datasetId: doc.datasetId }),
+    ]);
+
+    return res.json({
+      records,
+      pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/', upload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No spreadsheet file uploaded.' });
     }
-    const userId = getUserId(req);
+
+    const scope = await resolveAuthorizedRetailerScope(req, req.body?.retailerId, { allowAll: false });
+    if (!scope.ok) return res.status(scope.status).json({ error: scope.error });
+
+    const fileHash = computeFileHash(req.file.buffer);
+    const allowDuplicate = String(req.body?.allowDuplicate || 'false').toLowerCase() === 'true';
+
+    if (!allowDuplicate) {
+      const existing = await findDatasetByHash(scope.retailerId, fileHash);
+      if (existing) {
+        return res.status(409).json({
+          error: `This exact file was already uploaded as "${existing.fileName}" on ${new Date(existing.uploadDate).toLocaleDateString()}.`,
+          code: 'DUPLICATE_DATASET',
+          existingDataset: existing,
+        });
+      }
+    }
+
     const customMapping = parseMappingBody(req.body?.columnMapping);
     const parsed = parseSpreadsheetBuffer(req.file.buffer, req.file.originalname, {
-      storeName: req.body?.storeName || '',
+      storeName: req.body?.storeName || scope.retailer?.shopName || '',
       columnMapping: customMapping,
     });
 
-    const analytics = analyzeSalesRecords(parsed.records);
-
-    if (isMongoConnected()) {
-      const doc = await RetailDataset.create({
-        userId,
-        fileName: parsed.fileName,
-        fileSize: req.file.size,
-        sheetName: parsed.sheetName,
-        storeName: parsed.storeName,
-        rowCount: parsed.records.length,
-        duplicatesRemoved: parsed.duplicatesRemoved,
-        emptyCellsHandled: parsed.emptyCellsHandled,
-        headers: parsed.headers,
-        columnMapping: parsed.columnMapping,
-        previewRows: parsed.previewRows,
-        rawRows: parsed.rawRows,
-        recognizedColumns: parsed.recognizedColumns,
-        missingColumns: parsed.missingColumns,
-        missingOptionalColumns: parsed.missingOptionalColumns,
-        warnings: parsed.warnings,
-        hasPurchasePriceData: parsed.hasPurchasePriceData,
-        hasStockData: parsed.hasStockData,
-        hasDateData: parsed.hasDateData,
-        hasOrderIdData: parsed.hasOrderIdData,
-        dateRange: parsed.dateRange,
-        records: parsed.records,
-      });
-      return res.status(201).json({ dataset: doc, analytics, mode: 'mongodb' });
-    }
-
-    const memDoc = {
-      _id: `ds-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      userId,
-      fileName: parsed.fileName,
+    const dataset = await createDatasetWithRecords({
+      userId: req.user.id,
+      retailerId: scope.retailerId,
+      parsed,
       fileSize: req.file.size,
-      sheetName: parsed.sheetName,
-      storeName: parsed.storeName,
-      rowCount: parsed.records.length,
-      duplicatesRemoved: parsed.duplicatesRemoved,
-      emptyCellsHandled: parsed.emptyCellsHandled,
-      headers: parsed.headers,
-      columnMapping: parsed.columnMapping,
-      previewRows: parsed.previewRows,
-      rawRows: parsed.rawRows,
-      recognizedColumns: parsed.recognizedColumns,
-      missingColumns: parsed.missingColumns,
-      missingOptionalColumns: parsed.missingOptionalColumns,
-      warnings: parsed.warnings,
-      hasPurchasePriceData: parsed.hasPurchasePriceData,
-      hasStockData: parsed.hasStockData,
-      hasDateData: parsed.hasDateData,
-      hasOrderIdData: parsed.hasOrderIdData,
-      dateRange: parsed.dateRange,
+      mimeType: req.file.mimetype,
+      fileHash,
       records: parsed.records,
-      createdAt: new Date().toISOString(),
-    };
-    inMemoryDatasets.unshift(memDoc);
-    return res.status(201).json({ dataset: memDoc, analytics, mode: 'demo-memory' });
+    });
+
+    const analytics = analyzeSalesRecords(dataset.records || []);
+    return res.status(201).json({
+      dataset,
+      analytics,
+      mode: getDatabaseStatus().mode,
+    });
   } catch (err) {
-    return res.status(400).json({ error: err.message || 'Failed to parse spreadsheet.' });
+    err.status = err.status || 400;
+    return next(err);
   }
 });
 
-router.patch('/:id/mapping', async (req, res) => {
+router.patch('/:id/mapping', async (req, res, next) => {
   try {
-    const userId = getUserId(req);
-    const { id } = req.params;
-    const customMapping = parseMappingBody(req.body?.columnMapping);
-    const storeName = req.body?.storeName;
+    const scope = await resolveAuthorizedRetailerScope(req, null, { allowAll: true });
+    if (!scope.ok) return res.status(scope.status).json({ error: scope.error });
 
-    let doc = null;
-    if (isMongoConnected()) {
-      doc = await RetailDataset.findOne({ _id: id, userId });
-    } else {
-      doc = inMemoryDatasets.find((d) => d._id === id && d.userId === userId);
-    }
-    if (!doc) {
+    const doc = await getDatasetById(req.params.id, { includeRawRows: true, includeRecords: false });
+    if (!doc || !scope.retailerIds.includes(doc.retailerId)) {
       return res.status(404).json({ error: 'Dataset not found.' });
     }
     if (!doc.headers?.length || !doc.rawRows?.length) {
       return res.status(400).json({ error: 'Raw spreadsheet rows unavailable for remapping.' });
     }
 
+    const customMapping = parseMappingBody(req.body?.columnMapping);
     const reparsed = parseRowsWithMapping({
       headers: doc.headers,
       rawRows: doc.rawRows,
       mapping: customMapping || doc.columnMapping,
       fileName: doc.fileName,
       sheetName: doc.sheetName,
-      explicitStoreName: storeName ?? doc.storeName,
+      explicitStoreName: req.body?.storeName ?? doc.storeName,
     });
 
-    doc.columnMapping = reparsed.columnMapping;
-    doc.recognizedColumns = reparsed.recognizedColumns;
-    doc.missingColumns = reparsed.missingColumns;
-    doc.missingOptionalColumns = reparsed.missingOptionalColumns;
-    doc.duplicatesRemoved = reparsed.duplicatesRemoved;
-    doc.emptyCellsHandled = reparsed.emptyCellsHandled;
-    doc.warnings = reparsed.warnings;
-    doc.hasPurchasePriceData = reparsed.hasPurchasePriceData;
-    doc.hasStockData = reparsed.hasStockData;
-    doc.hasDateData = reparsed.hasDateData;
-    doc.hasOrderIdData = reparsed.hasOrderIdData;
-    doc.dateRange = reparsed.dateRange;
-    doc.rowCount = reparsed.records.length;
-    doc.records = reparsed.records;
-
-    if (isMongoConnected()) {
-      await doc.save();
-    }
-
-    const analytics = analyzeSalesRecords(reparsed.records);
-    return res.json({ dataset: doc, analytics });
+    const updated = await updateDatasetAfterRemap(doc.datasetId, reparsed);
+    const analytics = analyzeSalesRecords(updated.records || []);
+    return res.json({ dataset: updated, analytics });
   } catch (err) {
-    return res.status(400).json({ error: err.message || 'Failed to remap dataset.' });
+    err.status = err.status || 400;
+    return next(err);
   }
 });
 
-router.post('/:id/reanalyse', async (req, res) => {
+router.post('/:id/reanalyse', async (req, res, next) => {
   try {
-    const userId = getUserId(req);
-    const { id } = req.params;
-    const filters = req.body?.filters || {};
+    const scope = await resolveAuthorizedRetailerScope(req, null, { allowAll: true });
+    if (!scope.ok) return res.status(scope.status).json({ error: scope.error });
 
-    let doc = null;
-    if (isMongoConnected()) {
-      doc = await RetailDataset.findOne({ _id: id, userId }).lean();
-    } else {
-      doc = inMemoryDatasets.find((d) => d._id === id && d.userId === userId);
-    }
-    if (!doc) {
+    const doc = await getDatasetById(req.params.id, { includeRecords: true });
+    if (!doc || !scope.retailerIds.includes(doc.retailerId)) {
       return res.status(404).json({ error: 'Dataset not found.' });
     }
 
+    const filters = req.body?.filters || {};
     const analytics = analyzeSalesRecords(doc.records || [], filters);
     return res.json({ dataset: doc, analytics });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Failed to reanalyse dataset.' });
+    return next(err);
   }
 });
 
-router.delete('/:id', async (req, res) => {
+router.delete('/:id', async (req, res, next) => {
   try {
-    const userId = getUserId(req);
-    const { id } = req.params;
-    if (isMongoConnected()) {
-      const deleted = await RetailDataset.findOneAndDelete({ _id: id, userId });
-      if (!deleted) return res.status(404).json({ error: 'Dataset not found.' });
-      return res.json({ deleted: true });
+    const scope = await resolveAuthorizedRetailerScope(req, null, { allowAll: true });
+    if (!scope.ok) return res.status(scope.status).json({ error: scope.error });
+
+    const doc = await getDatasetById(req.params.id, { includeRecords: false });
+    if (!doc || !scope.retailerIds.includes(doc.retailerId)) {
+      return res.status(404).json({ error: 'Dataset not found.' });
     }
-    const idx = inMemoryDatasets.findIndex((d) => d._id === id && d.userId === userId);
-    if (idx === -1) return res.status(404).json({ error: 'Dataset not found.' });
-    inMemoryDatasets.splice(idx, 1);
-    return res.json({ deleted: true });
+    await deleteDatasetById(doc.datasetId);
+    return res.json({ deleted: true, datasetId: doc.datasetId });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return next(err);
   }
 });
 

@@ -91,6 +91,8 @@ export function analyzeSalesRecords(records = [], filters = {}) {
       },
       products: [],
       top10BestSelling: [],
+      top10RevenueProducts: [],
+      top10ProfitProducts: [],
       bottom10SlowMoving: [],
       bestSellingProducts: [],
       lowPerformingProducts: [],
@@ -224,8 +226,11 @@ export function analyzeSalesRecords(records = [], filters = {}) {
         item: itemKey,
         sku: row.sku || '',
         category: catKey,
+        normalizedKey: row.normalizedKey || itemKey.toLowerCase(),
+        unitSize: row.unitSize || '',
         sold: 0,
         revenue: 0,
+        costCoveredRevenue: 0,
         purchaseCost: 0,
         profit: 0,
         hasCostData: false,
@@ -247,6 +252,7 @@ export function analyzeSalesRecords(records = [], filters = {}) {
     }
     if (rowHasCost) {
       p.hasCostData = true;
+      p.costCoveredRevenue += revenue;
       p.purchaseCost += rowCost || 0;
       p.profit += rowProfit || 0;
       if (row.purchasePrice !== null && row.purchasePrice !== undefined) {
@@ -297,6 +303,7 @@ export function analyzeSalesRecords(records = [], filters = {}) {
       categoryMap.set(catKey, {
         category: catKey,
         revenue: 0,
+        costCoveredRevenue: 0,
         purchaseCost: 0,
         profit: 0,
         hasCostData: false,
@@ -310,6 +317,7 @@ export function analyzeSalesRecords(records = [], filters = {}) {
     c.productSet.add(itemKey);
     if (rowHasCost) {
       c.hasCostData = true;
+      c.costCoveredRevenue += revenue;
       c.purchaseCost += rowCost || 0;
       c.profit += rowProfit || 0;
     }
@@ -319,6 +327,7 @@ export function analyzeSalesRecords(records = [], filters = {}) {
       storeMap.set(storeKey, {
         store: storeKey,
         revenue: 0,
+        costCoveredRevenue: 0,
         purchaseCost: 0,
         profit: 0,
         hasCostData: false,
@@ -334,6 +343,7 @@ export function analyzeSalesRecords(records = [], filters = {}) {
     s.transactionCount += 1;
     if (rowHasCost) {
       s.hasCostData = true;
+      s.costCoveredRevenue += revenue;
       s.purchaseCost += rowCost || 0;
       s.profit += rowProfit || 0;
     }
@@ -450,8 +460,8 @@ export function analyzeSalesRecords(records = [], filters = {}) {
           : null;
 
       const marginPct =
-        p.hasCostData && p.revenue > 0
-          ? Number(((p.profit / p.revenue) * 100).toFixed(1))
+        p.hasCostData && p.costCoveredRevenue > 0
+          ? Number(((p.profit / p.costCoveredRevenue) * 100).toFixed(1))
           : null;
 
       // Declining sales check across halves of observed date range
@@ -484,6 +494,8 @@ export function analyzeSalesRecords(records = [], filters = {}) {
         item: p.item,
         sku: p.sku,
         category: p.category,
+        normalizedKey: p.normalizedKey,
+        unitSize: p.unitSize,
         sold: p.sold,
         unsold,
         availableStock,
@@ -512,6 +524,17 @@ export function analyzeSalesRecords(records = [], filters = {}) {
     .filter((p) => p.sold > 0)
     .sort((a, b) => b.sold - a.sold)
     .slice(0, 10);
+
+  const top10RevenueProducts = [...products]
+    .sort((a, b) => b.revenue - a.revenue)
+    .slice(0, 10);
+
+  const top10ProfitProducts = hasAnyCostData
+    ? [...products]
+        .filter((p) => p.hasCostData)
+        .sort((a, b) => (b.profit ?? 0) - (a.profit ?? 0))
+        .slice(0, 10)
+    : [];
 
   const bottom10SlowMoving = [...products]
     .sort((a, b) => a.sold - b.sold || (b.unsold || 0) - (a.unsold || 0))
@@ -608,7 +631,9 @@ export function analyzeSalesRecords(records = [], filters = {}) {
       sold: c.sold,
       productCount: c.productSet.size,
       marginPct:
-        c.hasCostData && c.revenue > 0 ? Number(((c.profit / c.revenue) * 100).toFixed(1)) : null,
+        c.hasCostData && c.costCoveredRevenue > 0
+          ? Number(((c.profit / c.costCoveredRevenue) * 100).toFixed(1))
+          : null,
     }))
     .sort((a, b) => b.revenue - a.revenue);
 
@@ -638,28 +663,55 @@ export function analyzeSalesRecords(records = [], filters = {}) {
         availableStock: storeStock,
         unsoldProducts: storeUnsold,
         marginPct:
-          s.hasCostData && s.revenue > 0 ? Number(((s.profit / s.revenue) * 100).toFixed(1)) : null,
+          s.hasCostData && s.costCoveredRevenue > 0
+            ? Number(((s.profit / s.costCoveredRevenue) * 100).toFixed(1))
+            : null,
       };
     })
     .sort((a, b) => b.revenue - a.revenue);
 
-  const priceComparison = products
-    .filter((p) => p.storeCount >= 1)
-    .map((p) => {
-      const spread =
-        p.lowestPriceStore && p.highestPriceStore
-          ? round2(p.highestPriceStore.sellingPrice - p.lowestPriceStore.sellingPrice)
-          : 0;
-      return {
+  // Match products safely across stores by normalized product identity AND unit/package size
+  const comparisonMap = new Map();
+  for (const p of products) {
+    const unitKey = String(p.unitSize || '').toLowerCase().trim();
+    const baseKey = String(p.normalizedKey || p.item || '').toLowerCase().trim();
+    const compKey = unitKey && !baseKey.includes(`::${unitKey}`) ? `${baseKey}::${unitKey}` : baseKey;
+    if (!comparisonMap.has(compKey)) {
+      comparisonMap.set(compKey, {
         item: p.item,
         sku: p.sku,
         category: p.category,
-        lowestStore: p.lowestPriceStore?.store || '—',
-        lowestPrice: p.lowestPriceStore?.sellingPrice || 0,
-        highestStore: p.highestPriceStore?.store || '—',
-        highestPrice: p.highestPriceStore?.sellingPrice || 0,
+        unitSize: p.unitSize || '',
+        comparisonKey: compKey,
+        storeRows: [],
+      });
+    }
+    const entry = comparisonMap.get(compKey);
+    for (const sr of p.stores) {
+      entry.storeRows.push({ ...sr, productName: p.item });
+    }
+  }
+
+  const priceComparison = Array.from(comparisonMap.values())
+    .map((entry) => {
+      const sorted = [...entry.storeRows].sort((a, b) => a.sellingPrice - b.sellingPrice);
+      const lowest = sorted[0] || null;
+      const highest = sorted[sorted.length - 1] || null;
+      const spread =
+        lowest && highest ? round2(highest.sellingPrice - lowest.sellingPrice) : 0;
+      return {
+        item: entry.item,
+        sku: entry.sku,
+        category: entry.category,
+        unitSize: entry.unitSize,
+        comparisonKey: entry.comparisonKey,
+        comparableStoreCount: new Set(entry.storeRows.map((r) => r.store)).size,
+        lowestStore: lowest?.store || '—',
+        lowestPrice: lowest?.sellingPrice || 0,
+        highestStore: highest?.store || '—',
+        highestPrice: highest?.sellingPrice || 0,
         spread,
-        stores: p.stores,
+        stores: entry.storeRows,
       };
     })
     .sort((a, b) => b.spread - a.spread || b.lowestPrice - a.lowestPrice);
@@ -745,23 +797,28 @@ export function analyzeSalesRecords(records = [], filters = {}) {
     };
   }
 
-  const finalGrossProfit = hasAnyCostData ? round2(totalRevenue - totalPurchaseCost) : null;
+  // Profit & margin are computed strictly over rows that actually supply cost/profit data
+  const finalGrossProfit = hasAnyCostData ? round2(costCoveredRevenue - totalPurchaseCost) : null;
   const finalPurchaseCost = hasAnyCostData ? round2(totalPurchaseCost) : null;
+  const partialCostData = hasAnyCostData && costCoveredRevenue < totalRevenue - 0.01;
   const finalMarginPct =
     hasAnyCostData && costCoveredRevenue > 0
-      ? Number(((finalGrossProfit / totalRevenue) * 100).toFixed(1))
+      ? Number(((finalGrossProfit / costCoveredRevenue) * 100).toFixed(1))
       : null;
 
   const avgSellingPrice = totalUnitsSold > 0 ? round2(priceUnitsWeighted / totalUnitsSold) : 0;
   let avgOrderValue = null;
   let aovType = 'unavailable';
+  let transactionCount = null;
   if (orderTotals.size > 0) {
     const sumOrders = Array.from(orderTotals.values()).reduce((a, b) => a + b, 0);
     avgOrderValue = round2(sumOrders / orderTotals.size);
     aovType = 'order';
+    transactionCount = orderTotals.size;
   } else if (hasAnyDateData && filteredRecords.length > 0) {
     avgOrderValue = round2(totalRevenue / filteredRecords.length);
     aovType = 'transaction';
+    transactionCount = filteredRecords.length;
   }
 
   const restockAssumptions = hasAnyStockData
@@ -785,12 +842,14 @@ export function analyzeSalesRecords(records = [], filters = {}) {
       avgSellingPrice,
       avgOrderValue,
       aovType,
+      transactionCount,
       totalProducts: filteredRecords.length,
       uniqueProducts: products.length,
       availableStock: currentAvailableStock,
       unsoldProducts: unsoldInventoryUnits,
       storeCount: storeSet.size,
       hasCostData: hasAnyCostData,
+      partialCostData,
       hasStockData: hasAnyStockData,
       hasDateData: hasAnyDateData,
       dateRange: { min: minDate, max: maxDate },
@@ -819,6 +878,8 @@ export function analyzeSalesRecords(records = [], filters = {}) {
     },
     products,
     top10BestSelling,
+    top10RevenueProducts,
+    top10ProfitProducts,
     bottom10SlowMoving,
     bestSellingProducts: top10BestSelling.slice(0, 6),
     lowPerformingProducts: bottom10SlowMoving.slice(0, 6),
